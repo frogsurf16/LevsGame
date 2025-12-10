@@ -1,0 +1,292 @@
+// Класс Game управляет сценой: камера, рендерер, ввод и главный цикл.
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import InputHandler from "./InputHandler.js";
+import World from "../world/World.js";
+import Renderer from "../world/Renderer.js";
+import Player from "../entities/Player.js";
+import Fox from "../entities/Fox.js";
+import Inventory from "./Inventory.js";
+import InventoryUI from "../ui/InventoryUI.js";
+import HealthUI from "../ui/HealthUI.js";
+import Panda from "../entities/Panda.js";
+
+export default class Game {
+  constructor(container) {
+    this.container = container;
+
+    // Логика: мир, игрок, лисы, ввод
+    this.world = new World();
+    this.player = new Player(this.world.getSpawnPosition());
+    this.foxes = this._spawnFoxes();
+    this.pandas = this.world.pandas;
+    this.inputHandler = new InputHandler();
+    this.inventory = this._setupInventory();
+    this.inventoryUI = new InventoryUI(this.inventory);
+    this.healthUI = new HealthUI();
+    // реагируем на изменение жизней: обновляем UI и при 0 возвращаем в лагерь
+    this.player.setHealthChangeCallback((hp) => this._onHealthChange(hp));
+
+    // 3D-сцена и камера
+    this.scene = new THREE.Scene();
+    this.playerHeight = null;
+    this._setupCamera();
+    this._setupRenderer();
+    this._setupLights();
+
+    // Рендерер сценических объектов (мир, забор, игрок, лисы, деревья)
+    this.sceneRenderer = new Renderer(this.world, this.player, this.foxes, this.pandas, this.scene);
+    this.playerHeight = this.sceneRenderer.getPlayerHeight();
+    this._setupControls();
+    this._setupMouseClicks(); // новый простой обработчик кликов
+    this._updateCameraFollow(true);
+    this._biomeLabel = document.getElementById("biome-label");
+
+    this._onResize = this._onResize.bind(this);
+    window.addEventListener("resize", this._onResize);
+
+    this.clock = new THREE.Clock();
+    this._loop = this._loop.bind(this);
+
+    // запоминаем тайл игрока, чтобы отслеживать выход через ворота
+    this.previousPlayerTile = this.world.tileFromPixels(this.player.x, this.player.y);
+  }
+
+  start() {
+    this.clock.start();
+    this.lastTime = this.clock.getElapsedTime();
+    requestAnimationFrame(this._loop);
+  }
+
+  _loop() {
+    const deltaTime = this.clock.getDelta();
+    this.update(deltaTime);
+    this._updateCameraFollow(false);
+    if (this.controls) {
+      this.controls.update();
+    }
+    this.render(deltaTime);
+    requestAnimationFrame(this._loop);
+  }
+
+  update(deltaTime) {
+    const prevTile = this.previousPlayerTile;
+    const movementBasis = this.player.getMovementBasis();
+    this.player.update(deltaTime, this.world, this.inputHandler, movementBasis);
+    const currentTile = this.world.tileFromPixels(this.player.x, this.player.y);
+
+    // Подгружаем чанки вокруг игрока
+    const added = this.world.ensureChunksAround(this.player.x, this.player.y, 1);
+    if (added) {
+      this.sceneRenderer.rebuildTrees();
+    }
+
+    // обновляем лис (их логика внутри Fox)
+    this.foxes.forEach((fox) => fox.update(deltaTime, this.world, this.player));
+    // обновляем панд (передаём игрока, чтобы они могли бояться)
+    this.pandas.forEach((panda) => panda.update(deltaTime, this.world, this.player));
+
+    this._checkSanctuaryExit(prevTile, currentTile);
+    this.previousPlayerTile = currentTile;
+  }
+
+  render(deltaTime) {
+    this.sceneRenderer.render(this.webglRenderer, this.camera, deltaTime);
+    // синхронизируем предмет в руке с текущим выбором инвентаря
+    const currentItem = this.inventory.getCurrentItem();
+    this.sceneRenderer.updateHeldItem(currentItem);
+    // показываем текущий биом под игроком
+    if (this._biomeLabel) {
+      const biome = this.world.getBiomeAt(this.player.x, this.player.y);
+      this._biomeLabel.textContent = `Biome: ${biome}`;
+    }
+  }
+
+  _setupCamera() {
+    const aspect = window.innerWidth / window.innerHeight;
+    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.1, 2000);
+    const center = this.world.getCenter();
+    this.camera.position.set(center.x, 260, center.z + 520);
+    this.camera.lookAt(center.x, 0, center.z);
+  }
+
+  _setupRenderer() {
+    this.webglRenderer = new THREE.WebGLRenderer({ antialias: true });
+    this.webglRenderer.setPixelRatio(window.devicePixelRatio || 1);
+    this.webglRenderer.setSize(window.innerWidth, window.innerHeight);
+    // фон сцены — голубое небо
+    this.webglRenderer.setClearColor(0x87ceeb, 1);
+    this.scene.background = new THREE.Color(0x87ceeb);
+
+    this.container.innerHTML = "";
+    this.container.appendChild(this.webglRenderer.domElement);
+  }
+
+  _setupControls() {
+    this.controls = new OrbitControls(this.camera, this.webglRenderer.domElement);
+    this.controls.minPolarAngle = Math.PI / 6; // позволяем видеть горизонт ближе к центру
+    this.controls.maxPolarAngle = Math.PI / 2.05;
+    const baseHeight = this.playerHeight || 18;
+    this.controls.minDistance = baseHeight * 1.6;
+    this.controls.maxDistance = baseHeight * 9.0;
+    this.controls.enablePan = false;
+  }
+
+  _setupMouseClicks() {
+    // простой обработчик правого клика по дереву через Raycaster
+    this.raycaster = new THREE.Raycaster();
+    this.mouseNDC = new THREE.Vector2();
+
+    const canvas = this.webglRenderer.domElement;
+    canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+    canvas.addEventListener("mousedown", (event) => {
+      console.log("mousedown event", event.button);
+      if (event.button !== 2) return; // реагируем только на правую кнопку
+      event.preventDefault();
+      this._onRightClick(event);
+    });
+  }
+
+  _onRightClick(event) {
+    // строим луч из камеры через точку клика и ищем деревья
+    const rect = this.webglRenderer.domElement.getBoundingClientRect();
+    this.mouseNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.mouseNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(this.mouseNDC, this.camera);
+    const treeMeshes = this.sceneRenderer.getTreeObjects();
+    const intersects = this.raycaster.intersectObjects(treeMeshes, false);
+
+    if (!intersects.length) return;
+
+    // берём первое попадание по стоящему дереву
+    const hit = intersects.find(
+      (i) => i.object.userData?.type === "tree" && i.object.userData.state === "tree"
+    );
+    if (!hit) return;
+
+    const id = hit.object.userData.id;
+    this.world.setTreeState(id, "log");
+    this.sceneRenderer.updateTreeState(id, "log");
+    console.log("tree fell to log", id);
+  }
+
+  _updateCameraFollow(forceReset) {
+    if (!this.controls) return;
+    const baseHeight = this.playerHeight || 18;
+    const playerPos = new THREE.Vector3(this.player.x, baseHeight * 0.5, this.player.y);
+    const forward = this.player.getForwardVector();
+    const backDist = baseHeight * 7.5;
+    const height = baseHeight * 3.0;
+    // Камера ставится позади героя по его взгляду, чтобы он появлялся спиной к нам
+    const offset = new THREE.Vector3(-forward.x * backDist, height, -forward.y * backDist);
+
+    const newTarget = playerPos;
+    if (forceReset) {
+      this.camera.position.copy(newTarget.clone().add(offset));
+    } else {
+      const delta = newTarget.clone().sub(this.controls.target);
+      this.camera.position.add(delta);
+    }
+    this.controls.target.copy(newTarget);
+  }
+
+  _setupLights() {
+    const ambient = new THREE.AmbientLight(0xffffff, 0.6);
+    this.scene.add(ambient);
+
+    const directional = new THREE.DirectionalLight(0xffffff, 0.6);
+    directional.position.set(200, 400, 200);
+    directional.castShadow = false;
+    this.scene.add(directional);
+  }
+
+  _onResize() {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.webglRenderer.setSize(width, height);
+  }
+
+  _checkSanctuaryExit(prevTile, currentTile) {
+    const wasInside = this.world.isInsideSanctuaryBounds(prevTile.x, prevTile.y);
+    const isInside = this.world.isInsideSanctuaryBounds(currentTile.x, currentTile.y);
+    const usedGate =
+      this.world.isGateTile(prevTile.x, prevTile.y) || this.world.isGateTile(currentTile.x, currentTile.y);
+
+    if (wasInside && !isInside && usedGate) {
+      this.onSanctuaryExit();
+    }
+  }
+
+  onSanctuaryExit() {
+    // здесь позже будет логика генерации биома
+    console.log("Игрок вышел из заповедника во внешний мир через дверь.");
+  }
+
+  // если жизни изменились — обновляем UI и при 0 возвращаем в лагерь
+  _onHealthChange(hp) {
+    if (this.healthUI) {
+      this.healthUI.setHealth(hp);
+    }
+    if (hp <= 0) {
+      this._resetPlayerToCamp();
+    }
+  }
+
+  // телепортируем игрока обратно в лагерь (заповедник)
+  _resetPlayerToCamp() {
+    const spawn = this.world.getSpawnPosition();
+    this.player.x = spawn.x;
+    this.player.y = spawn.y;
+    this.player.facingAngle = Math.PI / 2;
+    // при рестарте сбрасываем жизни и состояние игрока, как в начале игры
+    this.player.health = this.player.maxHealth;
+    if (this.healthUI) {
+      this.healthUI.setHealth(this.player.health);
+    }
+    this.previousPlayerTile = this.world.tileFromPixels(this.player.x, this.player.y);
+    this._updateCameraFollow(true);
+  }
+
+  _spawnFoxes() {
+    const foxes = [];
+    const count = 10;
+    const rareIndex = Math.floor(Math.random() * count);
+    for (let i = 0; i < count; i += 1) {
+      const spawn = this.world.getRandomFoxSpawnPosition();
+      if (spawn) {
+        foxes.push(new Fox(spawn, 40, i === rareIndex));
+      }
+    }
+    return foxes;
+  }
+
+  _setupInventory() {
+    // Стартовый инвентарь: кирка, топор, меч
+    const inv = new Inventory();
+    inv.addItem("pickaxe", 1);
+    inv.addItem("axe", 1);
+    inv.addItem("sword", 1);
+    inv.setCurrentItem("axe");
+    return inv;
+  }
+  _getCameraMoveBasis() {
+    // ????? ??????????? ??????, ????? ???????? ??? ? ???????? ???????????
+    const forward = new THREE.Vector3();
+    this.camera.getWorldDirection(forward);
+    forward.y = 0;
+    if (forward.lengthSq() === 0) {
+      forward.set(0, 0, -1);
+    } else {
+      forward.normalize();
+    }
+    const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+    return {
+      forward: { x: forward.x, y: forward.z },
+      right: { x: right.x, y: right.z },
+    };
+  }
+}
+

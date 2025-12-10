@@ -1,0 +1,107 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sanctuary Game 3D</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      height: 100%;
+      background: #d7ecd1;
+      font-family: Arial, sans-serif;
+    }
+    #app {
+      width: 100vw;
+      height: 100vh;
+    }
+    .overlay {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(255, 255, 255, 0.85);
+      color: #2f4f2f;
+      padding: 8px 12px;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+      user-select: none;
+      font-size: 14px;
+      line-height: 1.4;
+    }
+    .inventory-ui {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      background: rgba(255, 255, 255, 0.9);
+      border-radius: 10px;
+      padding: 10px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+      min-width: 180px;
+      font-size: 14px;
+      color: #2f4f2f;
+    }
+    .inventory-title {
+      font-weight: bold;
+      margin-bottom: 6px;
+    }
+    .inventory-items {
+      display: flex;
+      gap: 6px;
+    }
+    .inventory-item {
+      border: 1px solid #aac7aa;
+      border-radius: 6px;
+      padding: 6px 10px;
+      background: #e9f4e9;
+      cursor: pointer;
+    }
+    .inventory-item.active {
+      border-color: #4a90e2;
+      background: #d7e9ff;
+    }
+    .biome-label {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.85);
+      color: #2f4f2f;
+      padding: 6px 10px;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+      user-select: none;
+      font-size: 14px;
+    }
+    .daynight-label {
+      position: absolute;
+      top: 40px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.85);
+      color: #2f4f2f;
+      padding: 6px 10px;
+      border-radius: 8px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+      user-select: none;
+      font-size: 13px;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/": "/node_modules/three/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="overlay">
+    <div>WASD / стрелки — ходьба</div>
+    <div>Заповедник: забор не пройти</div>
+  </div>
+  <div id="biome-label" class="biome-label">Biome: loading...</div>
+  <div id="daynight-label" class="daynight-label">Day/Night: loading...</div>
+  <div id="app"></div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
