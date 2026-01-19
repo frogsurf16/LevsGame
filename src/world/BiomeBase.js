@@ -1,20 +1,30 @@
-// Базовый класс для биомов; конкретные биомы можно будет реализовать позже.
-export default class BiomeBase {
-  constructor(name = "base") {
+// Базовый класс для биомов; каждый биом отвечает за землю и своё небо
+export default class BaseBiome {
+  constructor(id, name, scene, camera, dayNightManager) {
+    this.id = id;
     this.name = name;
+    this.scene = scene;
+    this.camera = camera;
+    this.dayNightManager = dayNightManager;
+
+    this.skyMesh = null;
+    this.sunLight = null;
+    this.sunMesh = null;
   }
 
   getName() {
     return this.name;
   }
 
-  // Возвращает высоту для указанной точки. По умолчанию — 0.
-  getHeightAt(x, z) {
-    return 0;
+  init() {
+    // биом создаёт своё небо/солнце/землю
   }
 
-  // Хук для инициализации объектов биома (деревья, декор и т.д.)
-  generateContent() {
-    return [];
+  update(deltaTime) {
+    this.updateSky(deltaTime);
   }
+
+  updateSky(deltaTime) {} // биомы реализуют самостоятельно
+
+  applyTerrainColors(terrainMesh) {} // биомы реализуют самостоятельно
 }

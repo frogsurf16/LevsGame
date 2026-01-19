@@ -50,6 +50,8 @@ export default class InventoryUI {
         return "Кирка";
       case "sword":
         return "Меч";
+      case "wood":
+        return "Древесина";
       default:
         return type;
     }

@@ -1,15 +1,15 @@
 import * as THREE from "three";
 
 // timeOfDay от 0 до 1 — фаза суток
-// полный цикл 40 секунд (20 сек день + 20 сек ночь)
+// полный цикл 30 минут (10 мин день + 20 мин ночь)
 export default class DayNightManager {
   constructor(scene, renderer = null) {
     this.scene = scene;
     this.renderer = renderer;
     this.timeOfDay = 0.05; // при старте игры ставим время суток на утро
-    this.DAY_DURATION_SECONDS = 20; // 20 секунд
-    this.NIGHT_DURATION_SECONDS = 20; // 20 секунд
-    this.totalCycleSeconds = this.DAY_DURATION_SECONDS + this.NIGHT_DURATION_SECONDS; // 40 секунд
+    this.DAY_DURATION_SECONDS = 10 * 60; // 10 минут
+    this.NIGHT_DURATION_SECONDS = 20 * 60; // 20 минут
+    this.totalCycleSeconds = this.DAY_DURATION_SECONDS + this.NIGHT_DURATION_SECONDS; // 30 минут
     this.dayPortion = this.DAY_DURATION_SECONDS / this.totalCycleSeconds; // часть суток, когда солнце над горизонтом
 
     this.sunPivot = new THREE.Object3D();
@@ -19,10 +19,8 @@ export default class DayNightManager {
     this.scene.add(this.sunLight.target);
 
     // солнце: источник света + шарик на небе
-    const sunGeo = new THREE.SphereGeometry(16, 24, 24);
-    const sunMat = new THREE.MeshBasicMaterial({ color: 0xffa733, transparent: true });
-    this.horizonPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0); // горизонт y=0
-    sunMat.clippingPlanes = [this.horizonPlane];
+    const sunGeo = new THREE.SphereGeometry(60, 16, 16);
+    const sunMat = new THREE.MeshBasicMaterial({ color: 0xffff33 });
     this.sunMesh = new THREE.Mesh(sunGeo, sunMat);
     this.sunPivot.add(this.sunMesh);
 
@@ -31,6 +29,14 @@ export default class DayNightManager {
     this.scene.add(this.sunPivot);
     this.scene.add(this.ambientLight);
     this._applyLighting(0);
+  }
+
+  setSunParent(parent) {
+    if (!parent) return;
+    if (this.sunPivot.parent) {
+      this.sunPivot.parent.remove(this.sunPivot);
+    }
+    parent.add(this.sunPivot);
   }
 
   update(deltaSeconds, renderer) {
@@ -63,9 +69,10 @@ export default class DayNightManager {
     this.sunLight.target.updateMatrixWorld();
 
     const sunFactor = isDay ? Math.max(0, Math.sin(dayT * Math.PI)) : 0;
-    // позиция солнца; часть ниже y=0 будет скрыта клиппингом
-    this.sunMesh.position.set(sunX, sunY, sunZ);
-    this.sunMesh.visible = isDay;
+    if (this.sunMesh) {
+      this.sunMesh.position.set(sunX, sunY, sunZ);
+      this.sunMesh.visible = isDay;
+    }
 
     this.sunLight.intensity = 1.0 * sunFactor;
 

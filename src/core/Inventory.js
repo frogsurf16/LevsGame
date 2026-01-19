@@ -17,6 +17,22 @@ export default class Inventory {
     return (this.items.get(type) || 0) > 0;
   }
 
+  consumeItem(type, amount = 1) {
+    const existing = this.items.get(type) || 0;
+    if (existing < amount) return false;
+    const remaining = existing - amount;
+    if (remaining > 0) {
+      this.items.set(type, remaining);
+      return true;
+    }
+    this.items.delete(type);
+    if (this.currentItemType === type) {
+      const next = this.items.keys().next();
+      this.currentItemType = next.done ? null : next.value;
+    }
+    return true;
+  }
+
   setCurrentItem(type) {
     if (this.hasItem(type)) {
       this.currentItemType = type;

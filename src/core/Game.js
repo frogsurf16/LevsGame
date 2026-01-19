@@ -13,6 +13,7 @@ import Panda from "../entities/Panda.js";
 import Scorpion from "../entities/Scorpion.js";
 import { canMoveTo } from "../world/Collision.js";
 import DayNightManager from "../world/DayNightManager.js";
+import MagicForest from "../world/MagicForest.js";
 
 export default class Game {
   constructor(container) {
@@ -42,6 +43,12 @@ export default class Game {
     this._setupRenderer();
     this._setupLights();
 
+    // Менеджер дня/ночи и биом создаём до рендерера, чтобы он сразу знал о текущем биоме
+    this.dayNightManager = new DayNightManager(this.scene, this.webglRenderer);
+    this.world.setCurrentBiome(new MagicForest(this.scene, this.camera, this.dayNightManager));
+    this.world.getCurrentBiome()?.init?.();
+    this.world.ensureChunksAround(this.player.x, this.player.y, 1);
+
     // Рендерер сценических объектов (мир, забор, игрок, лисы, деревья)
     this.sceneRenderer = new Renderer(
       this.world,
@@ -49,10 +56,13 @@ export default class Game {
       this.foxes,
       this.pandas,
       this.scorpionBoss ? [this.scorpionBoss] : [],
-      this.scene
+      this.scene,
+      this.dayNightManager
     );
+    this.sceneRenderer.rebuildTrees();
     this.playerHeight = this.sceneRenderer.getPlayerHeight();
-    this.dayNightManager = new DayNightManager(this.scene, this.webglRenderer);
+    this._setupWoodBlocks();
+    this._placePlayerNearTrees();
     this._setupControls();
     this._setupMouseClicks(); // новый простой обработчик кликов
     this._updateCameraFollow(true);
@@ -65,9 +75,90 @@ export default class Game {
     this.clock = new THREE.Clock();
     this._loop = this._loop.bind(this);
     this._lastAttackTime = 0;
+    this._fallingTrees = new Map();
+    this.placedWoodBlocks = [];
+    this._woodBlockGeometry = null;
+    this._woodBlockMaterial = null;
+    this._woodBlockSize = 0;
+    this._woodBlockHeight = 0;
+    this._woodBlockRadius = 0;
 
     // запоминаем тайл игрока, чтобы отслеживать выход через ворота
     this.previousPlayerTile = this.world.tileFromPixels(this.player.x, this.player.y);
+  }
+
+  _placePlayerNearTrees() {
+    const pickTree = () => {
+      const magicTrees = this.world.getMagicForestTrees?.() || [];
+      if (magicTrees.length) {
+        const index = Math.floor(Math.random() * magicTrees.length);
+        return magicTrees[index];
+      }
+      const trees = this.world.treePositions || [];
+      if (!trees.length) return null;
+      const index = Math.floor(Math.random() * trees.length);
+      return trees[index];
+    };
+
+    let targetTree = pickTree();
+    // если деревьев ещё нет — создаём чанки рядом с центром и пробуем снова
+    if (!targetTree) {
+      const half = (this.world.chunkSize || 1024) * 0.5;
+      const rx = (Math.random() - 0.5) * half;
+      const rz = (Math.random() - 0.5) * half;
+      this.world.ensureChunksAround(rx, rz, 1);
+      this.sceneRenderer?.rebuildTrees?.();
+      targetTree = pickTree();
+    }
+
+    if (!targetTree) {
+      console.warn("Нет деревьев MagicForest для спауна игрока");
+      return;
+    }
+
+    const isMagicForest = (x, z) => {
+      const biomeName = this.world.getBiomeAt?.(x, z);
+      if (!biomeName) {
+        return this.world.getCurrentBiome?.()?.getName?.() === "MagicForest";
+      }
+      return biomeName === "MagicForest" || biomeName === "magic_forest";
+    };
+
+    // Спаун игрока только в MagicForest, рядом с деревьями
+    // Игрок не может появиться в пустом месте без леса
+    const attempts = 20;
+    for (let i = 0; i < attempts; i += 1) {
+      const tree = i === 0 ? targetTree : pickTree() || targetTree;
+      if (!tree) break;
+
+      // выбираем точку на небольшом расстоянии от дерева, чтобы не застрять в стволе
+      const dist = 8 + Math.random() * 4; // 8–12 единиц: близко к лесу, но безопасно
+      const angle = Math.random() * Math.PI * 2;
+      const x = tree.x + Math.cos(angle) * dist;
+      const z = tree.z + Math.sin(angle) * dist;
+      if (!isMagicForest(x, z)) continue;
+
+      const info = {};
+      if (!canMoveTo(this.world, x, z, this.player.radius, info)) continue;
+
+      this.player.x = x;
+      this.player.y = z;
+      this.previousPlayerTile = this.world.tileFromPixels(this.player.x, this.player.y);
+      this._updateCameraFollow(true);
+      this.world.ensureChunksAround(this.player.x, this.player.y, 1);
+      this.sceneRenderer?.rebuildTrees?.();
+      return;
+    }
+
+    // запасной вариант: если все попытки не сработали, ставим возле первого дерева подальше
+    const fallbackDist = 30 + Math.random() * 20;
+    const fallbackAngle = Math.random() * Math.PI * 2;
+    this.player.x = targetTree.x + Math.cos(fallbackAngle) * fallbackDist;
+    this.player.y = targetTree.z + Math.sin(fallbackAngle) * fallbackDist;
+    this.previousPlayerTile = this.world.tileFromPixels(this.player.x, this.player.y);
+    this._updateCameraFollow(true);
+    this.world.ensureChunksAround(this.player.x, this.player.y, 1);
+    this.sceneRenderer?.rebuildTrees?.();
   }
 
   start() {
@@ -108,6 +199,7 @@ export default class Game {
     }
 
     this._handlePlayerAttack();
+    this._updateFallingTrees(deltaTime);
 
     this._checkSanctuaryExit(prevTile, currentTile);
     this.previousPlayerTile = currentTile;
@@ -116,6 +208,9 @@ export default class Game {
   render(deltaTime) {
     if (this.dayNightManager) {
       this.dayNightManager.update(deltaTime, this.webglRenderer);
+    }
+    if (this.world.getCurrentBiome?.()) {
+      this.world.getCurrentBiome().update(deltaTime);
     }
     this.sceneRenderer.render(this.webglRenderer, this.camera, deltaTime);
     // синхронизируем предмет в руке с текущим выбором инвентаря
@@ -156,9 +251,9 @@ export default class Game {
     this.webglRenderer = new THREE.WebGLRenderer({ antialias: true });
     this.webglRenderer.setPixelRatio(window.devicePixelRatio || 1);
     this.webglRenderer.setSize(window.innerWidth, window.innerHeight);
-    // фон сцены — голубое небо
-    this.webglRenderer.setClearColor(0x87ceeb, 1);
-    this.scene.background = new THREE.Color(0x87ceeb);
+    // фон сцены теперь тёмный, чтобы было видно купол неба биома
+    this.webglRenderer.setClearColor(0x000000, 1);
+    this.scene.background = new THREE.Color(0x000000);
 
     this.container.innerHTML = "";
     this.container.appendChild(this.webglRenderer.domElement);
@@ -183,9 +278,14 @@ export default class Game {
     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
     canvas.addEventListener("mousedown", (event) => {
       console.log("mousedown event", event.button);
-      if (event.button !== 2) return; // реагируем только на правую кнопку
-      event.preventDefault();
-      this._onRightClick(event);
+      if (event.button === 2) {
+        event.preventDefault();
+        this._onRightClick(event);
+        return;
+      }
+      if (event.button === 0) {
+        this._onLeftClick(event);
+      }
     });
   }
 
@@ -196,21 +296,302 @@ export default class Game {
     this.mouseNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.mouseNDC, this.camera);
+    if (this._isHoldingWood()) {
+      this._tryPlaceWoodBlock();
+      return;
+    }
     const treeMeshes = this.sceneRenderer.getTreeObjects();
-    const intersects = this.raycaster.intersectObjects(treeMeshes, false);
+    const intersects = this.raycaster.intersectObjects(treeMeshes, true);
 
     if (!intersects.length) return;
 
     // берём первое попадание по стоящему дереву
-    const hit = intersects.find(
-      (i) => i.object.userData?.type === "tree" && i.object.userData.state === "tree"
-    );
-    if (!hit) return;
+    let targetTree = null;
+    for (const hit of intersects) {
+      const root = this._findTreeRoot(hit.object);
+      if (root) {
+        targetTree = root;
+        break;
+      }
+    }
+    if (!targetTree) return;
 
-    const id = hit.object.userData.id;
-    this.world.setTreeState(id, "log");
-    this.sceneRenderer.updateTreeState(id, "log");
-    console.log("tree fell to log", id);
+    console.log("Tree clicked", targetTree.userData?.id ?? "");
+    const treeId = targetTree.userData?.id;
+    const treeData = treeId !== undefined ? this.world.findTreeById(treeId) : null;
+    const isFallen = Boolean(treeData?.isFallen ?? targetTree.userData?.isFallen);
+    const isHarvested = Boolean(treeData?.isHarvested ?? targetTree.userData?.isHarvested);
+
+    if (isFallen) {
+      if (!this._isHoldingAxe()) {
+        console.log("Need axe");
+        return;
+      }
+      if (isHarvested) {
+        console.log("Tree already harvested");
+        return;
+      }
+      let collected = false;
+      if (this.inventory?.addItem) {
+        this.inventory.addItem("wood", 1);
+        collected = true;
+      }
+      if (collected) {
+        if (this.inventoryUI?.render) {
+          this.inventoryUI.render();
+        }
+        if (treeData) {
+          treeData.isHarvested = true;
+        }
+        targetTree.userData.isHarvested = true;
+        console.log("Wood collected");
+        // После добычи древесины дерево удаляется из мира (как будто его распилили на ресурсы)
+        const removeId = treeId ?? targetTree.userData?.id;
+        this.world?.removeTreeById?.(removeId);
+        this.sceneRenderer?.removeTreeById?.(removeId);
+        const fallKey = removeId ?? targetTree.uuid;
+        this._fallingTrees.delete(fallKey);
+      }
+      return;
+    }
+
+    const durationMultiplier = this._isHoldingAxe() ? 1 : 2;
+    this._startTreeFall(targetTree, durationMultiplier);
+  }
+
+  _setupWoodBlocks() {
+    if (this._woodBlockGeometry && this._woodBlockMaterial) return;
+    const baseHeight = this.playerHeight || 18;
+    const blockSize = Math.max(2, baseHeight * 0.25);
+    this._woodBlockSize = blockSize;
+    this._woodBlockHeight = blockSize;
+    this._woodBlockRadius = blockSize * 0.5;
+    this._woodBlockGeometry = new THREE.BoxGeometry(blockSize, blockSize, blockSize);
+    this._woodBlockMaterial = new THREE.MeshLambertMaterial({ color: 0x6b4b2a });
+  }
+
+  _tryPlaceWoodBlock() {
+    if (!this.inventory?.hasItem || !this.inventory.hasItem("wood")) return false;
+    this._setupWoodBlocks();
+
+    const targets = [];
+    const groundMesh = this.sceneRenderer?.groundMesh || null;
+    if (groundMesh) targets.push(groundMesh);
+    const treeMeshes = this.sceneRenderer?.getTreeObjects ? this.sceneRenderer.getTreeObjects() : [];
+    if (treeMeshes?.length) targets.push(...treeMeshes);
+    if (this.placedWoodBlocks?.length) targets.push(...this.placedWoodBlocks);
+
+    if (!targets.length) return false;
+    const intersects = this.raycaster.intersectObjects(targets, true);
+    if (!intersects.length) return false;
+
+    let hitType = null;
+    let hitPoint = null;
+    let hitBlock = null;
+    let hitNormal = null;
+    for (const hit of intersects) {
+      const obj = hit.object;
+      if (obj.userData?.type === "woodBlock") {
+        hitType = "woodBlock";
+        hitPoint = hit.point;
+        hitBlock = obj;
+        hitNormal = hit.face?.normal ? hit.face.normal.clone() : null;
+        break;
+      }
+      const treeRoot = this._findTreeRoot(obj);
+      if (treeRoot) {
+        hitType = "tree";
+        hitPoint = hit.point;
+        break;
+      }
+      if (groundMesh && obj === groundMesh) {
+        hitType = "ground";
+        hitPoint = hit.point;
+        break;
+      }
+    }
+
+    if (!hitType || !hitPoint) return false;
+
+    const blockSize = this._woodBlockSize || this._woodBlockHeight || 2;
+    const halfSize = blockSize * 0.5;
+    let placeX = hitPoint.x;
+    let placeZ = hitPoint.z;
+    let placeY = 0;
+    if (hitType === "woodBlock" && hitBlock) {
+      if (!hitNormal) return false;
+      // Определяем сторону блока по нормали поверхности, куда кликнул игрок
+      const normal = hitNormal.transformDirection(hitBlock.matrixWorld);
+      const absX = Math.abs(normal.x);
+      const absY = Math.abs(normal.y);
+      const absZ = Math.abs(normal.z);
+      let dir = new THREE.Vector3();
+      if (absY >= absX && absY >= absZ) {
+        if (normal.y < 0) return false;
+        dir.set(0, 1, 0);
+      } else if (absX >= absZ) {
+        dir.set(Math.sign(normal.x) || 1, 0, 0);
+      } else {
+        dir.set(0, 0, Math.sign(normal.z) || 1);
+      }
+      placeX = hitBlock.position.x + dir.x * blockSize;
+      placeY = hitBlock.position.y + dir.y * blockSize;
+      placeZ = hitBlock.position.z + dir.z * blockSize;
+    } else {
+      placeX = this._snapToGrid(placeX, blockSize);
+      placeZ = this._snapToGrid(placeZ, blockSize);
+      const groundY = this.world.getHeightAt(placeX, placeZ);
+      placeY = groundY + halfSize;
+    }
+
+    const minDist = (this.player.radius || 6) + halfSize;
+    const dx = placeX - this.player.x;
+    const dz = placeZ - this.player.y;
+    const dist = Math.hypot(dx, dz);
+    if (dist < minDist) {
+      if (hitType === "woodBlock") return false;
+      const forward = this.player.getForwardVector();
+      placeX = this.player.x + forward.x * minDist;
+      placeZ = this.player.y + forward.y * minDist;
+      placeX = this._snapToGrid(placeX, blockSize);
+      placeZ = this._snapToGrid(placeZ, blockSize);
+      const groundY = this.world.getHeightAt(placeX, placeZ);
+      placeY = groundY + halfSize;
+      const dx2 = placeX - this.player.x;
+      const dz2 = placeZ - this.player.y;
+      if (Math.hypot(dx2, dz2) < minDist) return false;
+    }
+
+    // Не ставим блок, если клетка уже занята
+    if (this._isWoodBlockOccupied(placeX, placeY, placeZ, blockSize * 0.1)) return false;
+
+    const consumed = this.inventory?.consumeItem ? this.inventory.consumeItem("wood", 1) : false;
+    if (!consumed) return false;
+
+    if (this.inventoryUI?.render) {
+      this.inventoryUI.render();
+    }
+
+    const block = new THREE.Mesh(this._woodBlockGeometry, this._woodBlockMaterial);
+    block.position.set(placeX, placeY, placeZ);
+    block.userData = { type: "woodBlock" };
+    this.scene.add(block);
+    this.placedWoodBlocks.push(block);
+    return true;
+  }
+
+  _isWoodBlockOccupied(x, y, z, epsilon = 0.1) {
+    if (!this.placedWoodBlocks?.length) return false;
+    for (const block of this.placedWoodBlocks) {
+      if (!block?.position) continue;
+      if (
+        Math.abs(block.position.x - x) <= epsilon &&
+        Math.abs(block.position.y - y) <= epsilon &&
+        Math.abs(block.position.z - z) <= epsilon
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _snapToGrid(value, size) {
+    if (!size) return value;
+    return Math.round(value / size) * size;
+  }
+
+  _findTreeRoot(object) {
+    let current = object;
+    while (current) {
+      if (current.userData?.type === "tree") return current;
+      current = current.parent;
+    }
+    return null;
+  }
+
+  _startTreeFall(treeRoot, durationMultiplier = 1) {
+    if (!treeRoot || treeRoot.userData?.isFallen) return;
+    const treeId = treeRoot.userData?.id;
+    const treeData = treeId !== undefined ? this.world.findTreeById(treeId) : null;
+    const baseX = treeData?.x ?? treeRoot.position.x;
+    const baseZ = treeData?.z ?? treeRoot.position.z;
+
+    const fallVector = new THREE.Vector3(baseX - this.player.x, 0, baseZ - this.player.y);
+    if (fallVector.lengthSq() < 0.0001) {
+      fallVector.set(1, 0, 0);
+    }
+    fallVector.normalize();
+
+    const fallDir = { x: fallVector.x, z: fallVector.z };
+    if (treeData) {
+      treeData.isFallen = true;
+      treeData.fallDir = fallDir;
+    }
+    treeRoot.userData.isFallen = true;
+    treeRoot.userData.fallDir = fallDir;
+
+    const startQuat = treeRoot.quaternion.clone();
+    const currentUp = new THREE.Vector3(0, 1, 0).applyQuaternion(startQuat).normalize();
+    const endQuat = new THREE.Quaternion().setFromUnitVectors(currentUp, fallVector).multiply(startQuat);
+
+    const groundY = this.world.getHeightAt(baseX, baseZ);
+    const trunkRadius = treeData?.trunkRadius ?? 1.8;
+    const scaleY = treeRoot.scale?.y ?? 1;
+    const startY = treeRoot.position.y;
+    const endY = groundY + trunkRadius * scaleY;
+
+    const key = treeId ?? treeRoot.uuid;
+    if (this._fallingTrees.has(key)) return;
+    const baseDuration = 0.45;
+    this._fallingTrees.set(key, {
+      id: treeId ?? treeRoot.uuid,
+      mesh: treeRoot,
+      startQuat,
+      endQuat,
+      startY,
+      endY,
+      elapsed: 0,
+      duration: baseDuration * durationMultiplier,
+    });
+  }
+
+  _onLeftClick(event) {
+    // Удар мечом по привидению
+    if (!this._isHoldingSword()) return;
+    const ghost = this.sceneRenderer.getGhostObject ? this.sceneRenderer.getGhostObject() : null;
+    if (!ghost) return;
+
+    const rect = this.webglRenderer.domElement.getBoundingClientRect();
+    this.mouseNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+    this.mouseNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(this.mouseNDC, this.camera);
+    const intersects = this.raycaster.intersectObject(ghost, false);
+    if (!intersects.length) return;
+
+    if (this.sceneRenderer.damageGhost) {
+      this.sceneRenderer.damageGhost(5); // -5 HP за удар мечом
+    }
+  }
+
+  _updateFallingTrees(deltaTime) {
+    if (!this._fallingTrees.size) return;
+    const completed = [];
+    this._fallingTrees.forEach((entry, key) => {
+      if (!entry.mesh || !entry.mesh.parent) {
+        completed.push(key);
+        return;
+      }
+      entry.elapsed += deltaTime;
+      const t = entry.duration > 0 ? Math.min(1, entry.elapsed / entry.duration) : 1;
+      entry.mesh.quaternion.copy(entry.startQuat).slerp(entry.endQuat, t);
+      entry.mesh.position.y = entry.startY + (entry.endY - entry.startY) * t;
+      if (t >= 1) {
+        console.log("Tree fell", entry.id ?? "");
+        completed.push(key);
+      }
+    });
+    completed.forEach((key) => this._fallingTrees.delete(key));
   }
 
   _updateCameraFollow(forceReset) {
@@ -338,6 +719,14 @@ export default class Game {
 
   _isHoldingSword() {
     return this.inventory?.getCurrentItem && this.inventory.getCurrentItem() === "sword";
+  }
+
+  _isHoldingAxe() {
+    return this.inventory?.getCurrentItem && this.inventory.getCurrentItem() === "axe";
+  }
+
+  _isHoldingWood() {
+    return this.inventory?.getCurrentItem && this.inventory.getCurrentItem() === "wood";
   }
 
   _findScorpionInFront() {

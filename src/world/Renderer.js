@@ -6,13 +6,14 @@ import * as SkeletonUtils from "three/examples/jsm/utils/SkeletonUtils.js";
 import AnimalModelManager from "./AnimalModelManager.js";
 
 export default class Renderer {
-  constructor(world, player, foxes, pandas, scorpions, scene) {
+  constructor(world, player, foxes, pandas, scorpions, scene, dayNightManager = null) {
     this.world = world;
     this.player = player;
     this.foxes = foxes || [];
     this.pandas = pandas || [];
     this.scorpions = scorpions || [];
     this.scene = scene;
+    this.dayNightManager = dayNightManager;
 
     this.gltfLoader = new GLTFLoader();
     this.materials = this._createMaterials();
@@ -33,8 +34,16 @@ export default class Renderer {
     this.scorpionCenter = null;
     this.scorpionAnimations = [];
     this.scorpionBaseScale = 1;
+    this.groundMesh = null;
     this.animalMixers = new Set();
     this.animalModelManager = new AnimalModelManager(this.gltfLoader);
+    this.ghostCube = null; // зелёный куб, летящий над MagicForest
+    this._ghostNextPickTime = 0;
+    this._ghostNextDamageTime = 0;
+    this._ghostHpMax = 10;
+    this._ghostHp = 10;
+    this._ghostHitCooldownMs = 300;
+    this._ghostTarget = null;
 
     // Построение сцены
     this._buildWorldMeshes();
@@ -50,6 +59,10 @@ export default class Renderer {
     });
     if (this.scorpions?.length) {
       this._loadScorpionModel();
+    }
+    const biome = this.world.getCurrentBiome?.();
+    if (biome?.getName && biome.getName() === "MagicForest") {
+      this._buildGhostCube();
     }
   }
 
@@ -127,13 +140,44 @@ export default class Renderer {
   // ---------- Земля ----------
   _buildWorldMeshes() {
     // плоский пол биома (MagicForest)
-    const size = this.world.getBiomeSize ? this.world.getBiomeSize() : (this.world.chunkSize || 1024) * 3;
+    const biome = this.world.getCurrentBiome?.();
+    const biomeSize = biome?.getSize ? biome.getSize() : null;
+    const baseSize = this.world.chunkSize || 1024;
+    const isMagicForest = biome?.getName && biome.getName() === "MagicForest";
+
+    if (isMagicForest) {
+      // Случайная форма пола MagicForest: неровный многоугольник, чтобы пол не был идеальным квадратом
+      const radius = (biomeSize || baseSize) * 0.5;
+      const wobble = radius * 0.25;
+      const segments = 24;
+      const shape = new THREE.Shape();
+      for (let i = 0; i <= segments; i += 1) {
+        const t = (i / segments) * Math.PI * 2;
+        // Не уменьшаем радиус: пол всегда накрывает всю область с деревьями
+        const r = radius + Math.random() * wobble;
+        const x = Math.cos(t) * r;
+        const y = Math.sin(t) * r;
+        if (i === 0) {
+          shape.moveTo(x, y);
+        } else {
+          shape.lineTo(x, y);
+        }
+      }
+      const geo = new THREE.ShapeGeometry(shape);
+      geo.rotateX(-Math.PI / 2);
+      this.groundMesh = new THREE.Mesh(geo, this.materials.grass);
+      this.scene.add(this.groundMesh);
+      this._spawnMagicForestGrassPatches(radius * 2, biome);
+      return;
+    }
+
+    // Для остальных биомов — прежний крупный квадрат
+    const size = baseSize * 6; // крупный пол на несколько чанков вокруг
     const geo = new THREE.PlaneGeometry(size, size);
     geo.rotateX(-Math.PI / 2);
-    const mesh = new THREE.Mesh(geo, this.materials.grass);
-    this.scene.add(mesh);
+    this.groundMesh = new THREE.Mesh(geo, this.materials.grass);
+    this.scene.add(this.groundMesh);
 
-    const biome = this.world.getCurrentBiome?.();
     if (biome?.getName && biome.getName() === "MagicForest") {
       this._spawnMagicForestGrassPatches(size, biome);
       return;
@@ -177,24 +221,33 @@ export default class Renderer {
     }
     this.magicGrassGroup = new THREE.Group();
     const patchColor = biome.getGrassPatchColor ? biome.getGrassPatchColor() : 0xff77cc;
-    const patchChance = 0.18;
-    const spacing = 30;
+    const bladeCount = 600; // меньше объектов, чтобы не лагало
     const half = size / 2;
-    for (let x = -half; x < half; x += spacing) {
-      for (let z = -half; z < half; z += spacing) {
-        if (Math.random() < patchChance) {
-          const patch = this._createPinkGrassPatch(patchColor);
-          const px = x + (Math.random() - 0.5) * spacing;
-          const pz = z + (Math.random() - 0.5) * spacing;
-          const groundY = this.world.getHeightAt(px, pz);
-          patch.position.set(px, groundY, pz);
-          patch.rotation.y = Math.random() * Math.PI * 2;
-          const s = 0.8 + Math.random() * 0.5;
-          patch.scale.set(s, s, s);
-          this.magicGrassGroup.add(patch);
-        }
-      }
+    const bladeHeight = (this.getPlayerHeight() || 18) * 0.3;
+    const bladeWidth = 1.1;
+    const bladeGeo = new THREE.PlaneGeometry(bladeWidth, bladeHeight);
+    const bladeMat = new THREE.MeshLambertMaterial({
+      color: patchColor,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const blades = new THREE.InstancedMesh(bladeGeo, bladeMat, bladeCount);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < bladeCount; i += 1) {
+      const x = -half + Math.random() * size;
+      const z = -half + Math.random() * size;
+      const groundY = this.world.getHeightAt(x, z);
+      dummy.position.set(x, groundY, z);
+      dummy.rotation.y = Math.random() * Math.PI * 2;
+      const s = 0.6 + Math.random() * 0.6;
+      dummy.scale.set(s, s, s);
+      dummy.updateMatrix();
+      blades.setMatrixAt(i, dummy.matrix);
     }
+    blades.instanceMatrix.needsUpdate = true;
+    this.magicGrassGroup.add(blades);
     this.scene.add(this.magicGrassGroup);
   }
 
@@ -358,7 +411,7 @@ export default class Renderer {
     this.treeMeshes.clear();
     if (biome?.getName && biome.getName() === "MagicForest") {
       const MAGIC_FOREST_TREE_SCALE = 2; // Делаем дерево в Magic Forest примерно в 2 раза больше
-      const content = biome.generateContent();
+      const content = this.world.treePositions || [];
       const trunkMaterial = new THREE.MeshLambertMaterial({ color: 0x2b1a12 });
       const canopyMaterial = new THREE.MeshLambertMaterial({ color: 0x7a4fff });
       content.forEach((tree, index) => {
@@ -366,14 +419,51 @@ export default class Renderer {
         group.scale.set(MAGIC_FOREST_TREE_SCALE, MAGIC_FOREST_TREE_SCALE, MAGIC_FOREST_TREE_SCALE);
         const groundY = this.world.getHeightAt(tree.x, tree.z);
         group.position.set(tree.x, groundY, tree.z);
-        group.userData = { type: "tree", id: index, state: "tree" };
+        const treeId = tree.id ?? index;
+        group.userData = {
+          type: "tree",
+          id: treeId,
+          state: "tree",
+          isFallen: Boolean(tree.isFallen),
+          isHarvested: Boolean(tree.isHarvested),
+          fallDir: tree.fallDir || null,
+        };
+        if (tree.isFallen) {
+          this._applyFallenTreeTransform(group, tree);
+        }
         this.treeGroup.add(group);
-        this.treeMeshes.set(index, { mesh: group, size: null });
+        this.treeMeshes.set(treeId, { mesh: group, size: null });
       });
       this.scene.add(this.treeGroup);
       return;
     }
     // fallback: ничего не строим
+  }
+
+  _applyFallenTreeTransform(treeMesh, treeData) {
+    if (!treeMesh || !treeData) return;
+    const dirData = treeData.fallDir || {};
+    let dirX = dirData.x ?? 1;
+    let dirZ = dirData.z ?? 0;
+    let len = Math.hypot(dirX, dirZ);
+    if (len < 0.0001) {
+      dirX = 1;
+      dirZ = 0;
+      len = 1;
+    }
+    dirX /= len;
+    dirZ /= len;
+
+    const fallVector = new THREE.Vector3(dirX, 0, dirZ);
+    const startQuat = treeMesh.quaternion.clone();
+    const currentUp = new THREE.Vector3(0, 1, 0).applyQuaternion(startQuat).normalize();
+    const targetQuat = new THREE.Quaternion().setFromUnitVectors(currentUp, fallVector).multiply(startQuat);
+    treeMesh.quaternion.copy(targetQuat);
+
+    const groundY = this.world.getHeightAt(treeData.x, treeData.z);
+    const trunkRadius = treeData.trunkRadius ?? 1.8;
+    const scaleY = treeMesh.scale?.y ?? 1;
+    treeMesh.position.y = groundY + trunkRadius * scaleY;
   }
 
   _createMagicForestTree(tree, trunkMaterial, canopyMaterial) {
@@ -476,6 +566,15 @@ export default class Renderer {
     this.treeMeshes.set(id, { mesh, size });
   }
 
+  removeTreeById(id) {
+    if (id === undefined || id === null) return;
+    const entry = this.treeMeshes.get(id);
+    if (!entry) return;
+    this.treeGroup.remove(entry.mesh);
+    this.scene.remove(entry.mesh);
+    this.treeMeshes.delete(id);
+  }
+
   getTreeObjects() {
     return Array.from(this.treeMeshes.values()).map((entry) => entry.mesh);
   }
@@ -542,6 +641,32 @@ export default class Renderer {
       entry.mesh.position.set(panda.x, groundY + offset, panda.y);
       this._updateAnimalAnimation(entry, panda.vx, panda.vy);
     });
+  }
+
+  _updateGroundColor() {
+    if (!this.materials?.grass) return;
+    const biome = this.world.getCurrentBiome?.();
+    if (!biome || biome.getName?.() !== "MagicForest" || !this.dayNightManager) return;
+    const baseColor = new THREE.Color(biome.getGroundColor ? biome.getGroundColor() : 0x3a2340);
+    const t = this.dayNightManager.timeOfDay || 0;
+    const dayPortion = this.dayNightManager.dayPortion || 0.5;
+    let targetColor = baseColor.clone();
+    if (t < dayPortion) {
+      const dayT = t / dayPortion; // 0..1 внутри дня
+      const lighten = 0.1 * Math.sin(Math.PI * dayT); // мягкое осветление в середине дня
+      targetColor.offsetHSL(0, 0, lighten);
+    }
+    this.materials.grass.color.copy(targetColor);
+  }
+
+  _updateGroundPosition() {
+    if (!this.groundMesh) return;
+    const center = this.world.getCenter ? this.world.getCenter() : { x: 0, z: 0 };
+    this.groundMesh.position.set(center.x, 0, center.z); // пол остаётся под всеми деревьями, а не привязан к игроку
+    // Двигаем розовую траву MagicForest вместе с полом, чтобы она оставалась внутри биома
+    if (this.magicGrassGroup) {
+      this.magicGrassGroup.position.set(center.x, 0, center.z);
+    }
   }
 
   _getDesiredFoxHeight() {
@@ -699,6 +824,93 @@ export default class Renderer {
     return new THREE.Vector3(scorpion.x, groundY + entry.height, scorpion.y);
   }
 
+  _buildGhostCube() {
+    if (this.ghostCube) return;
+    const geom = new THREE.BoxGeometry(4, 4, 4);
+    const mat = new THREE.MeshBasicMaterial({ color: 0x00ff00 });
+    this.ghostCube = new THREE.Mesh(geom, mat);
+    this.ghostCube.name = "MagicForestGhost";
+    this.scene.add(this.ghostCube);
+    this._pickGhostTarget(true);
+  }
+
+  _pickGhostTarget(force = false) {
+    const biome = this.world.getCurrentBiome?.();
+    if (!biome?.getSize) return;
+    const center = this.world.getCenter ? this.world.getCenter() : { x: 0, z: 0 };
+    // стартуем примерно из центра биома, на высоте
+    const baseHeight = 40;
+    const jitterHeight = 10;
+    const x = center.x + (Math.random() - 0.5) * biome.getSize() * 0.4;
+    const z = center.z + (Math.random() - 0.5) * biome.getSize() * 0.4;
+    const y = baseHeight + Math.random() * jitterHeight;
+    this._ghostTarget = new THREE.Vector3(x, y, z);
+    this._ghostNextPickTime = performance.now() + 1000; // быстро переключимся на игрока
+    if (force && this.ghostCube) {
+      this.ghostCube.position.set(x, y, z);
+    }
+  }
+
+  getGhostObject() {
+    return this.ghostCube;
+  }
+
+  damageGhost(amount = 0) {
+    if (!this.ghostCube) return false;
+    const now = performance.now();
+    if (now < this._ghostNextDamageTime) return false;
+    this._ghostHp = Math.max(0, (this._ghostHp || this._ghostHpMax) - amount);
+    this._ghostNextDamageTime = now + this._ghostHitCooldownMs;
+    if (this._ghostHp <= 0) {
+      this.scene.remove(this.ghostCube);
+      this.ghostCube = null;
+      this._ghostTarget = null;
+      return true;
+    }
+    return false;
+  }
+
+  _updateGhostCube(deltaTime) {
+    if (!this.ghostCube || !this.player) return;
+    const biome = this.world.getCurrentBiome?.();
+    if (!biome || biome.getName?.() !== "MagicForest") {
+      this.ghostCube.visible = false;
+      return;
+    }
+    this.ghostCube.visible = true;
+
+    // цель — игрок
+    const hoverHeight = 30;
+    const bob = Math.sin(performance.now() * 0.003) * 1.5;
+    const target = new THREE.Vector3(this.player.x, hoverHeight + bob, this.player.y);
+
+    const pos = this.ghostCube.position.clone();
+    const toTarget = target.clone().sub(pos);
+    const dist = toTarget.length();
+    const moveSpeed = 12;
+    if (dist > 0.001) {
+      const step = Math.min(dist, moveSpeed * deltaTime);
+      toTarget.normalize().multiplyScalar(step);
+      pos.add(toTarget);
+    }
+    pos.y = target.y;
+    this.ghostCube.position.copy(pos);
+
+    // Урон игроку при контакте
+    const dx = this.player.x - this.ghostCube.position.x;
+    const dz = this.player.y - this.ghostCube.position.z;
+    const hitDist = (this.player.radius || 6) + 2;
+    if (dx * dx + dz * dz <= hitDist * hitDist) {
+      const now = performance.now();
+      if (now >= this._ghostNextDamageTime) {
+        if (this.player.takeDamage) {
+          this.player.takeDamage(2); // -2 жизни
+        }
+        this._ghostNextDamageTime = now + 700; // кд 0.7с
+      }
+    }
+  }
+
   // ---------- Обновление/рендер ----------
   updateHeldItem() {
     // визуал предмета в руке опущен для простоты
@@ -707,6 +919,9 @@ export default class Renderer {
   render(webglRenderer, camera, deltaTime = 0) {
     this._syncPlayerMesh();
     this._syncAnimals();
+    this._updateGroundColor();
+    this._updateGroundPosition();
+    this._updateGhostCube(deltaTime);
     if (deltaTime) {
       if (this.animalMixers.size) {
         this.animalMixers.forEach((mixer) => mixer.update(deltaTime));
